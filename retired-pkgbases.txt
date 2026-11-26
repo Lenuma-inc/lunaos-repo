@@ -1,5 +1,6 @@
 asusctl
 cpptrace
+gpu-screen-recorder
 gpu-screen-recorder-gtk
 gpu-screen-recorder-notification
 gpu-screen-recorder-ui

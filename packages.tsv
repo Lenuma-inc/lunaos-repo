@@ -33,7 +33,6 @@ gnome-randr-rust	https://github.com/archlinux/aur.git	gnome-randr-rust	-s
 greetd-dms-greeter-git	https://github.com/archlinux/aur.git	greetd-dms-greeter-git	-s		
 memstrack	https://github.com/archlinux/aur.git	memstrack	-si		
 snoop	https://github.com/archlinux/aur.git	snoop	-s		
-gpu-screen-recorder	https://github.com/archlinux/aur.git	gpu-screen-recorder	-si		
 cassette	https://github.com/archlinux/aur.git	cassette	-s		
 gapless	https://github.com/archlinux/aur.git	gapless	-s		
 qogir-cursor-theme	https://gitlab.com/LunaOS/pkgbuilds/lunaos-extra-pkgbuilds/qogir-cursor-theme.git	HEAD	-s		

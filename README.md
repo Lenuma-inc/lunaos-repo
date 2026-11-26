@@ -34,8 +34,9 @@ The buildbot runs every two hours. It builds changed packages and their dependen
 checks ABI compatibility, and opens issues for upstream updates or required `pkgrel`
 bumps. Failed builds block their dependents; other packages are still published.
 
-Sources and build options are listed in [`packages.tsv`](packages.tsv). To rebuild
-packages manually, open **Actions → LunaOS Repo Update → Run workflow** and select
+Sources and build options are listed in [`packages.tsv`](packages.tsv). The optional
+`subdir` column points to the package directory relative to the source repository
+root; omit it when the `PKGBUILD` is at the root. To rebuild packages manually, open **Actions → LunaOS Repo Update → Run workflow** and select
 all packages or enter package directories.
 
 Removing a source from `packages.tsv` retires its published packages. For older

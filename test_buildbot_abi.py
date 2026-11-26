@@ -11,6 +11,39 @@ from buildbot_abi import changed_vtables, runtime_paths, version_nodes, vtable_s
 from buildbot_runtime import CommandError, Runtime
 
 
+class PackageSourceTests(unittest.TestCase):
+    def test_clone_returns_nested_package_directory(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            row = buildbot.read_manifest()["bibata-cursor-theme"]
+            expected = root / "bibata-cursor-theme" / "extra/bibata-cursor-theme"
+
+            def run(args, **kwargs):
+                if args[:2] == ["git", "clone"]:
+                    expected.mkdir(parents=True)
+                if args[:2] == ["git", "rev-parse"]:
+                    self.assertEqual(kwargs["cwd"], root / row["directory"])
+                    return "revision"
+
+            with patch.object(buildbot, "WORK", root), patch.object(buildbot, "run", side_effect=run) as command:
+                self.assertEqual(buildbot.clone(row, "revision"), (expected, "revision"))
+            commands = [call.args[0] for call in command.call_args_list]
+            self.assertIn("--filter=blob:none", commands[0])
+            self.assertIn("--no-checkout", commands[0])
+            sparse = ["git", "sparse-checkout", "set", "--no-cone", "/extra/bibata-cursor-theme/"]
+            self.assertLess(commands.index(sparse), commands.index(["git", "checkout", "--detach", "revision"]))
+
+    def test_manifest_rejects_parent_in_source_subdir(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "packages.tsv").write_text(
+                "directory\turl\tref\tmakepkg_flags\tbefore\tafter\tsubdir\n"
+                "example\thttps://example.org/repo.git\tmain\t-s\t\t\textra/../example\n"
+            )
+            with patch.object(buildbot, "ROOT", root), self.assertRaisesRegex(RuntimeError, "unsafe source subdirectory"):
+                buildbot.read_manifest()
+
+
 class ArchiveScanTests(unittest.TestCase):
     def test_invalid_provenance_is_logged_without_discarding_archive(self) -> None:
         with tempfile.TemporaryDirectory() as temp:

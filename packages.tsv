@@ -1,4 +1,4 @@
-directory	url	ref	makepkg_flags	before	after
+directory	url	ref	makepkg_flags	before	after	subdir
 quickshell-git	https://gitlab.com/LunaOS/pkgbuilds/lunaos-extra-pkgbuilds/quickshell-git.git	HEAD	-si		
 dms-shell	https://gitlab.com/LunaOS/pkgbuilds/lunaos-extra-pkgbuilds/dms-shell.git	HEAD	-s		
 gnome-control-center	https://gitlab.com/LunaOS/pkgbuilds/lunaos-extra-pkgbuilds/gnome/gnome-control-center.git	HEAD	-s		
@@ -112,3 +112,4 @@ galaxybudsclient-bin	https://github.com/archlinux/aur.git	galaxybudsclient-bin	-
 asusctltray-git	https://github.com/archlinux/aur.git	asusctltray-git	-d		
 lunaos-appstream-data	https://github.com/Lenuma-inc/appstream-data.git	main	-d		
 pz	https://github.com/Lenuma-inc/pz.git	HEAD	-s		
+bibata-cursor-theme	https://code.manjaro.org/packages/PKGBUILDs.git	main	-s			extra/bibata-cursor-theme

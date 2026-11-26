@@ -51,18 +51,22 @@ def network_run(args, **kwargs):
 def read_manifest():
     with (ROOT / "packages.tsv").open(newline="") as f:
         reader = csv.DictReader(f, delimiter="\t")
-        if reader.fieldnames != ["directory", "url", "ref", "makepkg_flags", "before", "after"]:
+        if reader.fieldnames != ["directory", "url", "ref", "makepkg_flags", "before", "after", "subdir"]:
             raise RuntimeError("packages.tsv has an invalid header")
         rows = list(reader)
     if not rows or len({row["directory"] for row in rows}) != len(rows):
         raise RuntimeError("packages.tsv is empty or contains duplicate directories")
     for row in rows:
+        row["subdir"] = row["subdir"] or ""
         if None in row or any(value is None for value in row.values()):
             raise RuntimeError(f"invalid manifest row: {row}")
         if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9@._+-]*", row["directory"]) or row["directory"] == "packages":
             raise RuntimeError(f"unsafe package directory: {row['directory']}")
         if not row["url"].startswith("https://") or not row["ref"] or row["ref"].startswith("-"):
             raise RuntimeError(f"invalid source for {row['directory']}")
+        if row["subdir"] and not all(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._+-]*", part)
+                                     for part in row["subdir"].split("/")):
+            raise RuntimeError(f"unsafe source subdirectory: {row['subdir']}")
         shlex.split(row["makepkg_flags"])
     return {row["directory"]: row for row in rows}
 
@@ -78,6 +82,10 @@ def source_sha(row):
     raise RuntimeError(f"remote ref not found: {row['url']} {row['ref']}")
 
 
+def package_path(row):
+    return WORK / row["directory"] / row.get("subdir", "")
+
+
 def clone(row, expected=None):
     path = WORK / row["directory"]
     if path.exists():
@@ -85,6 +93,9 @@ def clone(row, expected=None):
     args = ["git", "clone", "--depth", "1"]
     if row["ref"] != "HEAD":
         args += ["--branch", row["ref"], "--single-branch"]
+    subdir = row.get("subdir")
+    if subdir:
+        args += ["--filter=blob:none", "--no-checkout", "--no-tags"]
     args += [row["url"], str(path)]
     # Failed shallow clones can leave a directory behind; remove it per attempt.
     for attempt in range(1, 4):
@@ -101,16 +112,23 @@ def clone(row, expected=None):
     revision = run(["git", "rev-parse", "HEAD"], cwd=path)
     if expected and revision != expected:
         network_run(["git", "fetch", "--depth", "1", "origin", expected], cwd=path)
-        run(["git", "checkout", "--detach", expected], cwd=path)
+    if subdir:
+        run(["git", "sparse-checkout", "set", "--no-cone", f"/{subdir}/"], cwd=path)
+    if subdir or (expected and revision != expected):
+        run(["git", "checkout", "--detach", expected or revision], cwd=path)
         revision = run(["git", "rev-parse", "HEAD"], cwd=path)
     run(["chown", "-R", "user:user", str(path)])
-    return path, revision
+    package = package_path(row)
+    if not package.resolve().is_relative_to(path.resolve()) or not package.is_dir():
+        raise RuntimeError(f"invalid package source directory: {package}")
+    return package, revision
 
 
 def build_inputs_changed(path, previous, current):
     """Ignore nvchecker-only commits when deciding whether a pkgrel was missed."""
     run(["runuser", "-u", "user", "--", "git", "fetch", "--depth", "1", "origin", previous], cwd=path)
-    files = run(["runuser", "-u", "user", "--", "git", "diff", "--name-only", previous, current], cwd=path).splitlines()
+    files = run(["runuser", "-u", "user", "--", "git", "diff", "--name-only", previous, current, "--", "."],
+                cwd=path).splitlines()
     return any(Path(name).name != ".nvchecker.toml" for name in files)
 
 
@@ -156,15 +174,15 @@ def srcinfo(path):
     if nvchecker.is_file():
         info["nvchecker_config"] = nvchecker.read_text()
     info["dynamic_version"] = bool(re.search(r"(?m)^\s*(?:function\s+)?pkgver\s*\(\)", pkgbuild))
-    if (path / ".git").exists():
-        info["source_timestamp"] = int(run(["runuser", "-u", "user", "--", "git", "show", "-s", "--format=%ct", "HEAD"], cwd=path))
     return info
 
 
 def package_info(path):
     try:
         info = srcinfo(path)
-        info["tree"] = run(["runuser", "-u", "user", "--", "git", "rev-parse", "HEAD^{tree}"], cwd=path)
+        info["tree"] = run(["runuser", "-u", "user", "--", "git", "rev-parse", "HEAD:./"], cwd=path)
+        info["source_timestamp"] = int(run(["runuser", "-u", "user", "--", "git", "show", "-s", "--format=%ct", "HEAD"],
+                                           cwd=path))
         return info
     except (OSError, RuntimeError, ValueError) as exc:
         raise RuntimeError(f"cannot read .SRCINFO: {exc}") from exc
@@ -1225,7 +1243,7 @@ def main():
             inputs_changed = False
             if sources.get(name) and refs[name] != sources[name] and not same_tree:
                 try:
-                    inputs_changed = build_inputs_changed(WORK / name, sources[name], refs[name])
+                    inputs_changed = build_inputs_changed(package_path(packages[name]), sources[name], refs[name])
                     if not inputs_changed:
                         metadata_only_changes[name] = refs[name]
                 except Exception as exc:
@@ -1302,7 +1320,7 @@ def main():
                     path, revisions[name] = clone(row, refs[name])
                     metadata[name] = package_info(path)
                 else:
-                    path = WORK / name
+                    path = package_path(row)
                 # Bootstrap cycles/unchanged local dependencies from the downloaded release.
                 local = []
                 for dependency in sorted(dependencies[name]):

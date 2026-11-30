@@ -123,27 +123,46 @@ def publish_release(root: Path, repo: str, hashes: dict[str, str], metadata: set
 
 
 def publish_s3(root: Path, repo: str, hashes: dict[str, str], metadata: set[str]) -> None:
-    server = os.environ["FTP_SERVER"]
-    target = os.environ["SERVER_DIR"].rstrip("/")
-    if (not re.fullmatch(r"[a-zA-Z0-9.-]+", server) or
-            any(not SAFE_NAME.fullmatch(part) for part in target.split("/"))):
-        raise ValueError("Unsafe FTP destination")
-    connection = ["lftp", "-u", os.environ["FTP_USERNAME"] + "," + os.environ["FTP_PASSWORD"], server]
-    settings = ("set cmd:fail-exit yes\nset cmd:move-background no\nset ftp:ssl-force yes\n"
-                "set ftp:ssl-protect-data yes\nset ssl:check-hostname yes\nset ssl:verify-certificate yes\n"
-                "set net:timeout 30\nset net:max-retries 3\n"
-                "set xfer:use-temp-file yes\n")
+    bucket = os.environ["AWS_BUCKET_NAME"]
+    endpoint = os.environ["AWS_ENDPOINT_URL"]
+    if not endpoint.startswith("https://") or endpoint == "https://":
+        raise ValueError("AWS_ENDPOINT_URL must use HTTPS")
+    region = os.environ.get("AWS_REGION")
+    if not region:
+        match = re.match(r"^https://s3\.([a-z0-9-]+)\.[a-z0-9.-]+(?::[0-9]+)?(?:/|$)", endpoint)
+        if not match:
+            raise ValueError("Cannot infer region from AWS_ENDPOINT_URL; set AWS_REGION")
+        region = match[1]
+    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]*", bucket):
+        raise ValueError("Unsafe S3 bucket name")
+    prefix = "lunaos-repo/"
+    target = f"s3://{bucket}/{prefix}"
     catalog = f"{repo}.sha256.json"
     with tempfile.TemporaryDirectory(prefix="lunaos-publish-") as temp:
         staging = Path(temp)
-        previous = staging / "previous.json"
-        listing = staging / "remote.names"
-        commands = (settings + f'mkdir -p "{target}"\ncd "{target}"\n'
-                    f'get "{catalog}" -o "{previous}" || echo "No usable upload catalog; checking all files"\n'
-                    f'cls -1 > "{listing}"\nbye\n')
-        subprocess.run(connection, input=commands, text=True, check=True)
+        config = staging / "aws.conf"
+        config.write_text("[default]\ns3 =\n    addressing_style = path\n")
+        env = dict(os.environ, AWS_CONFIG_FILE=str(config), AWS_PAGER="",
+                   AWS_REQUEST_CHECKSUM_CALCULATION="when_required",
+                   AWS_RESPONSE_CHECKSUM_VALIDATION="when_required")
+
+        def aws(*args):
+            return subprocess.run(["aws", "--endpoint-url", endpoint,
+                                   "--region", region, *args], env=env, text=True, check=True,
+                                  stdout=subprocess.PIPE).stdout
+
+        def list_remote():
+            result = json.loads(aws("s3api", "list-objects-v2", "--bucket", bucket,
+                                    "--prefix", prefix, "--delimiter", "/", "--output", "json"))
+            return {key[len(prefix):] for item in (result.get("Contents") or [])
+                    if (key := item["Key"]).startswith(prefix) and key != prefix
+                    and "/" not in key[len(prefix):]}
+
+        present = list_remote()
         old_hashes = {}
-        if previous.exists():
+        if catalog in present:
+            previous = staging / "previous.json"
+            aws("s3", "cp", target + catalog, str(previous), "--only-show-errors")
             try:
                 old_hashes = json.loads(previous.read_text())
                 if not isinstance(old_hashes, dict):
@@ -151,34 +170,27 @@ def publish_s3(root: Path, repo: str, hashes: dict[str, str], metadata: set[str]
             except ValueError:
                 print("[WARN] Invalid upload catalog; uploading all files")
                 old_hashes = {}
-        present = set(listing.read_text().splitlines())
         changed = {name for name, digest in hashes.items() if old_hashes.get(name) != digest or name not in present}
         for phase, required in (("packages", hashes.keys() - metadata), ("databases", hashes.keys())):
-            directory = staging / phase
-            directory.mkdir()
-            for name in changed & (metadata if phase == "databases" else hashes.keys() - metadata):
-                (directory / name).symlink_to((root / name).resolve())
-            commands = settings
-            if any(directory.iterdir()):
-                commands += (f'mirror --reverse --no-recursion --no-perms --dereference --transfer-all '
-                             f'--parallel={1 if phase == "databases" else 4} --verbose "{directory}" "{target}"\n')
-            commands += f'cd "{target}"\ncls -1 > "{listing}"\nbye\n'
-            subprocess.run(connection, input=commands, text=True, check=True)
-            present = set(listing.read_text().splitlines())
+            selected = changed & (metadata if phase == "databases" else hashes.keys() - metadata)
+            if selected:
+                directory = staging / phase
+                directory.mkdir()
+                for name in selected:
+                    (directory / name).symlink_to((root / name).resolve())
+                aws("s3", "cp", str(directory), target, "--recursive", "--follow-symlinks", "--only-show-errors")
+            present = list_remote()
             if missing := required - present:
-                raise RuntimeError("FTP verification failed: " + ", ".join(sorted(missing)))
+                raise RuntimeError("S3 verification failed: " + ", ".join(sorted(missing)))
+        obsolete = sorted(name for name in present - hashes.keys() - {catalog} if not name.startswith("."))
+        if any(not SAFE_NAME.fullmatch(name) for name in obsolete):
+            raise ValueError("Unsafe remote filename; refusing cleanup")
+        for name in obsolete:
+            aws("s3", "rm", target + name, "--only-show-errors")
         local_catalog = staging / catalog
         local_catalog.write_text(json.dumps(hashes, sort_keys=True) + "\n")
-        commands = settings + f'cd "{target}"\n'
-        for name in sorted(present - hashes.keys() - {catalog}):
-            if name.startswith("."):
-                continue
-            if not SAFE_NAME.fullmatch(name):
-                raise ValueError("Unsafe remote filename; refusing cleanup")
-            commands += f'rm "{name}"\n'
-        commands += f'put "{local_catalog}" -o "{catalog}"\nbye\n'
-        subprocess.run(connection, input=commands, text=True, check=True)
-        print(f"[OK] FTP: {len(changed)} changed files uploaded")
+        aws("s3", "cp", str(local_catalog), target + catalog, "--only-show-errors")
+        print(f"[OK] S3: {len(changed)} changed files uploaded")
 
 
 def main() -> None:

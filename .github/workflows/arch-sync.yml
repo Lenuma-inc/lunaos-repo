@@ -23,9 +23,10 @@ jobs:
       options: --privileged
 
     env:
-      BUCKET_NAME: ${{ secrets.S3_BUCKET_NAME }}
-      AWS_ACCESS_KEY_ID: ${{ secrets.FTP_USERNAME }}
-      AWS_SECRET_ACCESS_KEY: ${{ secrets.FTP_PASSWORD }}
+      AWS_BUCKET_NAME: ${{ secrets.AWS_BUCKET_NAME }}
+      AWS_ENDPOINT_URL: ${{ secrets.AWS_ENDPOINT_URL }}
+      AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
 
     steps:
       - name: Checkout repository
@@ -34,7 +35,7 @@ jobs:
       - name: Prepare Arch Linux container
         run: |
           pacman -Syuu --noconfirm --disable-download-timeout --needed \
-            curl lftp python aws-cli
+            curl python aws-cli
           pacman-key --init
           pacman -S --noconfirm archlinux-keyring || true
           rm -rf /var/cache/pacman/pkg/download-*
@@ -47,4 +48,5 @@ jobs:
         run: |
           chmod +x ./sync-archlinux.sh
           python -m unittest test_sync_archlinux.py -v
+          aws --version
           ./sync-archlinux.sh

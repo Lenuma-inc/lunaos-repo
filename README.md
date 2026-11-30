@@ -45,18 +45,23 @@ archives without `.buildbot.json` metadata, also add the `pkgbase` to
 
 ## Arch mirror sync
 
-`arch-sync.yml` syncs Arch packages to Beget S3 at
-`https://s3.ru1.storage.beget.cloud` (region `ru1`), under
+`arch-sync.yml` syncs Arch packages to the configured S3 endpoint under
 `archlinux-mirror/{core,multilib,extra}/os/x86_64/`.
-After all repositories sync successfully, `archlinux-mirror/lastsync` publishes
-the upstream Unix timestamp captured before the sync.
+The source is an Arch HTTPS mirror. Each run compares its `lastupdate` with
+`archlinux-mirror/lastupdate` in S3. If they match, the run only refreshes
+`archlinux-mirror/lastsync`. Otherwise it synchronizes `core`, `multilib`, and
+`extra`, verifies the required package objects before publishing their databases,
+and removes obsolete package objects after publishing the corresponding databases.
+It saves `lastupdate` only after all three repositories succeed and the upstream
+marker still matches; `lastsync` is copied from the upstream mirror.
 
-The workflow uses these GitHub Actions secrets:
+Both S3 workflows use these GitHub Actions secrets:
 
-- `FTP_USERNAME`: S3 access key.
-- `FTP_PASSWORD`: S3 secret key.
-- `S3_BUCKET_NAME`: bucket name.
+- `AWS_ACCESS_KEY_ID`: S3 access key.
+- `AWS_SECRET_ACCESS_KEY`: S3 secret key.
+- `AWS_BUCKET_NAME`: bucket name.
+- `AWS_ENDPOINT_URL`: HTTPS URL of the S3 endpoint.
 
-For a local run, install `aws-cli`, `curl`, `lftp`, and Python. Set
-`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and `BUCKET_NAME`, then run
+For a local run, install `aws-cli`, `curl`, and Python. Set
+the same four environment variables, then run
 `./sync-archlinux.sh`.

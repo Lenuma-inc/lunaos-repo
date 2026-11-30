@@ -73,7 +73,7 @@ jobs:
 
       - name: Prepare container
         run: |
-          pacman -Syuu --noconfirm --disable-download-timeout --needed git wget gnupg lftp github-cli python nvchecker binutils libarchive curl
+          pacman -Syuu --noconfirm --disable-download-timeout --needed git wget gnupg aws-cli github-cli python nvchecker binutils libarchive curl
           cp "$GITHUB_WORKSPACE/makepkg.conf" /etc/makepkg.conf
 
           yes | pacman -Scc
@@ -219,11 +219,10 @@ jobs:
       - name: Upload repository to S3
         if: steps.buildbot.outputs.repository_changed != '0'
         env:
-          FTP_SERVER: ftp.ru1.storage.beget.cloud
-          FTP_USERNAME: ${{ secrets.FTP_USERNAME }}
-          FTP_PASSWORD: ${{ secrets.FTP_PASSWORD }}
-          LOCAL_DIR: ${{ env.PKGDEST }}/
-          SERVER_DIR: ${{ secrets.S3_BUCKET_NAME }}/lunaos-repo/
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          AWS_BUCKET_NAME: ${{ secrets.AWS_BUCKET_NAME }}
+          AWS_ENDPOINT_URL: ${{ secrets.AWS_ENDPOINT_URL }}
         run: python3 "$GITHUB_WORKSPACE/publish-repo.py" s3
 
       - name: Save package state

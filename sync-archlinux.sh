@@ -4,8 +4,22 @@ export LC_ALL=C
 
 : "${AWS_ACCESS_KEY_ID:?AWS_ACCESS_KEY_ID is required}"
 : "${AWS_SECRET_ACCESS_KEY:?AWS_SECRET_ACCESS_KEY is required}"
-: "${BUCKET_NAME:?BUCKET_NAME is required}"
-if [[ ! "$BUCKET_NAME" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ ]]; then
+: "${AWS_BUCKET_NAME:?AWS_BUCKET_NAME is required}"
+: "${AWS_ENDPOINT_URL:?AWS_ENDPOINT_URL is required}"
+if [[ "$AWS_ENDPOINT_URL" != https://?* ]]; then
+    echo '[ERROR] AWS_ENDPOINT_URL must use HTTPS' >&2
+    exit 1
+fi
+if [[ -z "${AWS_REGION:-}" ]]; then
+    if [[ "$AWS_ENDPOINT_URL" =~ ^https://s3\.([a-z0-9-]+)\.[a-z0-9.-]+(:[0-9]+)?(/|$) ]]; then
+        AWS_REGION="${BASH_REMATCH[1]}"
+    else
+        echo '[ERROR] Cannot infer region from AWS_ENDPOINT_URL; set AWS_REGION' >&2
+        exit 1
+    fi
+fi
+export AWS_REGION
+if [[ ! "$AWS_BUCKET_NAME" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ ]]; then
     echo '[ERROR] Invalid bucket name' >&2
     exit 1
 fi
@@ -17,20 +31,10 @@ TEMP_DIR=$(mktemp -d -t arch-mirror.XXXXXXXXXX)
 trap 'rm -rf -- "$TEMP_DIR"' EXIT
 trap 'echo "[ERROR] Mirror sync failed at line $LINENO" >&2' ERR
 
-cat > "$TEMP_DIR/lftp.conf" <<'CONFIG'
-set cmd:fail-exit yes
-set cmd:move-background no
-set net:timeout 30
-set net:max-retries 3
-set net:reconnect-interval-base 2
-set net:reconnect-interval-max 10
-CONFIG
-
 export AWS_CONFIG_FILE="$TEMP_DIR/aws.conf"
 export AWS_PAGER=''
 cat > "$AWS_CONFIG_FILE" <<'CONFIG'
 [default]
-region = ru1
 retry_mode = standard
 max_attempts = 3
 request_checksum_calculation = when_required
@@ -41,12 +45,12 @@ s3 =
 CONFIG
 
 aws_s3() {
-    aws --endpoint-url https://s3.ru1.storage.beget.cloud --region ru1 "$@"
+    aws --endpoint-url "$AWS_ENDPOINT_URL" --region "$AWS_REGION" "$@"
 }
 
 list_remote() {
     # AWS CLI automatically follows all ListObjectsV2 pages.
-    aws_s3 s3api list-objects-v2 --bucket "$BUCKET_NAME" --prefix "$prefix" \
+    aws_s3 s3api list-objects-v2 --bucket "$AWS_BUCKET_NAME" --prefix "$prefix" \
         --delimiter / --output json > "$TEMP_DIR/remote.json"
     python3 - "$prefix" "$TEMP_DIR/remote.json" > "$TEMP_DIR/remote.sizes" <<'PYTHON'
 import json
@@ -54,7 +58,7 @@ import sys
 
 prefix = sys.argv[1]
 with open(sys.argv[2]) as stream:
-    for item in json.load(stream).get('Contents', []):
+    for item in (json.load(stream).get('Contents') or []):
         key = item['Key']
         name = key[len(prefix):]
         if key.startswith(prefix) and name and '/' not in name and not any(c.isspace() for c in name):
@@ -84,7 +88,7 @@ transfer() {
     aws_s3 s3 cp "$staging/$file" "$target_dir/$file" --only-show-errors
 }
 export -f aws_s3 transfer
-export TEMP_DIR MIRROR_BASE BUCKET_NAME
+export TEMP_DIR MIRROR_BASE AWS_BUCKET_NAME
 
 curl --fail --silent --show-error --location --retry 2 \
     --output "$TEMP_DIR/lastsync" "$MIRROR_BASE/lastsync"
@@ -93,23 +97,64 @@ if [[ ! "$(cat "$TEMP_DIR/lastsync")" =~ ^[0-9]+$ ]]; then
     exit 1
 fi
 
+marker_key='archlinux-mirror/lastupdate'
+mirror_target="s3://$AWS_BUCKET_NAME/archlinux-mirror"
+
+fetch_lastupdate() {
+    curl --fail --silent --show-error --location --retry 2 --proto '=https' \
+        --output "$1" "$MIRROR_BASE/lastupdate"
+    if [[ ! "$(cat "$1")" =~ ^[0-9]+$ ]]; then
+        echo '[ERROR] Invalid upstream lastupdate' >&2
+        return 1
+    fi
+}
+
+publish_timestamp() {
+    aws_s3 s3 cp "$TEMP_DIR/$1" "$mirror_target/$1" \
+        --content-type text/plain --cache-control no-cache --only-show-errors
+}
+
+fetch_lastupdate "$TEMP_DIR/lastupdate"
+# List the exact key before downloading it: a missing marker is normal, but
+# an authorization or network error must not silently trigger a full sync.
+marker_exists=$(aws_s3 s3api list-objects-v2 --bucket "$AWS_BUCKET_NAME" --prefix "$marker_key" \
+    --output json --query "contains(Contents[].Key || \`[]\`, '$marker_key')")
+case "$marker_exists" in
+    true)
+        aws_s3 s3 cp "$mirror_target/lastupdate" "$TEMP_DIR/published.lastupdate" --only-show-errors
+        if [[ "$(cat "$TEMP_DIR/lastupdate")" == "$(cat "$TEMP_DIR/published.lastupdate")" ]]; then
+            publish_timestamp lastsync
+            echo '[OK] Arch mirror unchanged; refreshed lastsync'
+            exit 0
+        fi
+        ;;
+    false) ;;
+    *) echo '[ERROR] Unexpected S3 lastupdate listing' >&2; exit 1 ;;
+esac
+
 for repo in core multilib extra; do
     echo "[INFO] Syncing $repo"
     metadata="$TEMP_DIR/$repo"
     mkdir "$metadata"
     source_url="$MIRROR_BASE/$repo/os/x86_64"
     prefix="archlinux-mirror/$repo/os/x86_64/"
-    target_dir="s3://$BUCKET_NAME/${prefix%/}"
+    target_dir="s3://$AWS_BUCKET_NAME/${prefix%/}"
     export repo target_dir
 
     # Pin the databases before copying the packages they reference.
-    lftp <<EOF
-source "$TEMP_DIR/lftp.conf"
-mirror --no-recursion --dereference --no-perms --verbose \
-    --exclude-glob '*' --include '(^|/)$repo\.(db|files)(\.sig)?$' \
-    "$source_url" "$metadata"
-bye
-EOF
+    for suffix in db files db.sig files.sig; do
+        file="$repo.$suffix"
+        if status=$(curl --fail --silent --show-error --location --retry 2 \
+            --proto '=https' --write-out '%{http_code}' \
+            --output "$metadata/$file" "$source_url/$file"); then
+            [[ -s "$metadata/$file" ]]
+        elif [[ "$suffix" == *.sig && ( "$status" == 404 || "$status" == 410 ) ]]; then
+            rm -f -- "$metadata/$file"
+        else
+            echo "[ERROR] Could not download $file (HTTP $status)" >&2
+            exit 1
+        fi
+    done
     for database in db files; do
         tar -xOf "$metadata/$repo.$database" --wildcards '*/desc' |
             awk '$0 == "%FILENAME%" { getline; print }' |
@@ -159,6 +204,7 @@ with tarfile.open(sys.argv[1]) as archive, open(sys.argv[2], 'w') as checksums:
         print(f'{name}\t{size}')
         print(f'{name}.sig\t{signature_size}')
 PY
+    echo "[INFO] Listing $repo in Beget S3"
     list_remote
     awk 'FILENAME == ARGV[1] { if ($1 ~ /^[0-9]+$/) sizes[$2] = $1; next }
          $2 == "?" || !($1 in sizes) || sizes[$1] != $2 { print $1 }' \
@@ -202,6 +248,11 @@ PY
     echo "[OK] $repo synchronized"
 done
 
-aws_s3 s3 cp "$TEMP_DIR/lastsync" "s3://$BUCKET_NAME/archlinux-mirror/lastsync" \
-    --content-type text/plain --cache-control no-cache --only-show-errors
+fetch_lastupdate "$TEMP_DIR/final.lastupdate"
+if [[ "$(cat "$TEMP_DIR/lastupdate")" != "$(cat "$TEMP_DIR/final.lastupdate")" ]]; then
+    echo '[ERROR] Upstream lastupdate changed during sync; retry to finish the new snapshot' >&2
+    exit 1
+fi
+publish_timestamp lastupdate
+publish_timestamp lastsync
 echo '[OK] Arch mirror synchronization completed'

@@ -11,30 +11,30 @@ import unittest
 
 
 SCRIPT = Path(__file__).with_name('sync-archlinux.sh')
-FAKE_LFTP = r'''#!/usr/bin/env python3
-import json, os, re, shutil, sys
-from pathlib import Path
-root = Path(os.environ['SYNC_TEST_ROOT'])
-commands = sys.stdin.read()
-repo = re.search(r'archlinux/(core|multilib|extra)/', commands).group(1)
-with (root / 'calls.jsonl').open('a') as out:
-    out.write(json.dumps({'repo': repo, 'stage': 'metadata', 'commands': commands}) + '\n')
-if os.environ.get('SYNC_TEST_FAIL') == 'metadata':
-    sys.exit(7)
-target = re.search(r'"https://[^\"]+" "([^\"]+)"', commands).group(1)
-for source in (root / 'fixtures' / repo).iterdir():
-    shutil.copyfile(source, Path(target) / source.name)
-'''
 FAKE_AWS = r'''#!/usr/bin/env python3
 import fcntl, json, os, re, sys
 from pathlib import Path
 root = Path(os.environ['SYNC_TEST_ROOT'])
 args = sys.argv[1:]
-assert args[:4] == ['--endpoint-url', 'https://s3.ru1.storage.beget.cloud', '--region', 'ru1']
+assert args[:4] == ['--endpoint-url', 'https://s3.test-region.example.test', '--region', 'test-region']
 assert '--no-paginate' not in args and '--no-sign-request' not in args
 config = Path(os.environ['AWS_CONFIG_FILE']).read_text()
 assert 'addressing_style = path' in config and 'max_concurrent_requests = 1' in config
 args = args[4:]
+marker = 'archlinux-mirror/lastupdate'
+marker_url = 's3://test-bucket/' + marker
+if args[:2] == ['s3api', 'list-objects-v2'] and marker in args:
+    assert args[args.index('--query') + 1] == "contains(Contents[].Key || `[]`, 'archlinux-mirror/lastupdate')"
+    if os.environ.get('SYNC_TEST_FAIL') == 'marker-probe':
+        sys.exit(7)
+    print(json.dumps((root / 'lastupdate').exists()))
+    sys.exit(0)
+if args[:2] == ['s3', 'cp'] and args[2] == marker_url:
+    Path(args[3]).write_bytes((root / 'lastupdate').read_bytes())
+    sys.exit(0)
+if args[:2] == ['s3', 'cp'] and args[3] == marker_url:
+    (root / 'lastupdate').write_bytes(Path(args[2]).read_bytes())
+    sys.exit(0)
 if args[:2] == ['s3', 'cp'] and args[3] == 's3://test-bucket/archlinux-mirror/lastsync':
     with (root / 'calls.jsonl').open('a') as out:
         out.write(json.dumps({'repo': None, 'stage': 'lastsync', 'args': args}) + '\n')
@@ -77,7 +77,7 @@ with (root / 'aws.lock').open('w') as lock:
         if stage == 'verify' and os.environ.get('SYNC_TEST_CORRUPT_AFTER'):
             result[package] = 2
         # An empty bucket response omits Contents entirely.
-        print(json.dumps({'Contents': [{'Key': prefix + name, 'Size': size} for name, size in result.items()]} if result else {}))
+        print(json.dumps({'Contents': [{'Key': prefix + name, 'Size': size} for name, size in result.items()]} if result else ({'Contents': None} if os.environ.get('SYNC_TEST_NULL_CONTENTS') else {})))
         state['lists'] += 1
     elif stage == 'packages':
         path = Path(args[2])
@@ -91,15 +91,39 @@ with (root / 'aws.lock').open('w') as lock:
     statefile.write_text(json.dumps(state))
 '''
 FAKE_CURL = r'''#!/usr/bin/env python3
-import json, os, sys
+import json, os, shutil, sys
 from pathlib import Path
 root = Path(os.environ['SYNC_TEST_ROOT'])
 with (root / 'curl.jsonl').open('a') as out:
     out.write(json.dumps(sys.argv[-1]) + '\n')
+if sys.argv[-1].endswith('/lastupdate'):
+    target = Path(sys.argv[sys.argv.index('--output') + 1])
+    if os.environ.get('SYNC_TEST_FAIL') == 'lastupdate-download':
+        sys.exit(22)
+    timestamp = '1792396801' if (target.name == 'final.lastupdate' and
+                                  os.environ.get('SYNC_TEST_CHANGED_UPSTREAM')) else '1792396800'
+    target.write_text(timestamp + '\n')
+    sys.exit(0)
 if sys.argv[-1].endswith('/lastsync'):
     if os.environ.get('SYNC_TEST_FAIL') == 'lastsync-download':
         sys.exit(22)
     Path(sys.argv[sys.argv.index('--output') + 1]).write_text(os.environ.get('SYNC_TEST_LASTSYNC', '1792396800\n'))
+    sys.exit(0)
+target = Path(sys.argv[sys.argv.index('--output') + 1])
+repo = sys.argv[-1].split('/')[-4]
+if '--write-out' in sys.argv:
+    if target.name == repo + '.db':
+        with (root / 'calls.jsonl').open('a') as out:
+            out.write(json.dumps({'repo': repo, 'stage': 'metadata'}) + '\n')
+    source = root / 'fixtures' / repo / target.name
+    if os.environ.get('SYNC_TEST_FAIL') == 'metadata':
+        print('503')
+        sys.exit(22)
+    if not source.exists():
+        print('404')
+        sys.exit(22)
+    shutil.copyfile(source, target)
+    print('200')
     sys.exit(0)
 if os.environ.get('SYNC_TEST_DOWNLOAD_FAIL') or (os.environ.get('SYNC_TEST_MIRROR_FAIL') and 'berkeley.edu' in sys.argv[-1]):
     sys.exit(22)
@@ -116,13 +140,13 @@ class SyncTests(unittest.TestCase):
         self.root = Path(self.temp.name)
         binary = self.root / 'bin'
         binary.mkdir()
-        for name, code in [('lftp', FAKE_LFTP), ('aws', FAKE_AWS), ('curl', FAKE_CURL)]:
+        for name, code in [('aws', FAKE_AWS), ('curl', FAKE_CURL)]:
             path = binary / name
             path.write_text(code)
             path.chmod(0o755)
         self.env = dict(os.environ, PATH=str(binary) + ':' + os.environ['PATH'],
                         SYNC_TEST_ROOT=str(self.root), AWS_ACCESS_KEY_ID='test-user',
-                        AWS_SECRET_ACCESS_KEY='test-secret', BUCKET_NAME='test-bucket')
+                        AWS_SECRET_ACCESS_KEY='test-secret', AWS_BUCKET_NAME='test-bucket', AWS_ENDPOINT_URL='https://s3.test-region.example.test', AWS_REGION='')
         for repo in ('core', 'multilib', 'extra'):
             directory = self.root / 'fixtures' / repo
             directory.mkdir(parents=True)
@@ -151,12 +175,35 @@ class SyncTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('0 of 2 files need transfer', result.stdout)
         self.assertEqual((self.root / 'lastsync').read_text(), '1792396800\n')
+        self.assertEqual((self.root / 'lastupdate').read_text(), '1792396800\n')
         self.assertEqual(self.calls()[-1]['stage'], 'lastsync')
         for repo in ('core', 'multilib', 'extra'):
             calls = [call for call in self.calls() if call['repo'] == repo]
             self.assertEqual([c['stage'] for c in calls], ['metadata', 'probe', 'verify', 'publish', 'delete', 'delete', 'delete'])
             deleted = {c['args'][2].rsplit('/', 1)[1] for c in calls if c['stage'] == 'delete'}
             self.assertEqual(deleted, {repo + '.db.sig', 'old-1-1-any.pkg.tar.zst', 'old-1-1-any.pkg.tar.zst.sig'})
+
+    def test_unchanged_mirror_refreshes_only_lastsync(self):
+        (self.root / 'lastupdate').write_text('1792396800\n')
+        result = self.run_sync(SYNC_TEST_LASTSYNC='1792396809\n')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('mirror unchanged', result.stdout)
+        self.assertEqual([c['stage'] for c in self.calls()], ['lastsync'])
+        self.assertEqual((self.root / 'lastsync').read_text(), '1792396809\n')
+
+    def test_mirror_that_changes_during_sync_does_not_advance_timestamps(self):
+        (self.root / 'lastupdate').write_text('1792396799\n')
+        result = self.run_sync(SYNC_TEST_CHANGED_UPSTREAM='1')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('Upstream lastupdate changed', result.stderr)
+        self.assertTrue(any(c['stage'] == 'publish' for c in self.calls()))
+        self.assertEqual((self.root / 'lastupdate').read_text(), '1792396799\n')
+        self.assertFalse((self.root / 'lastsync').exists())
+
+    def test_lastupdate_lookup_failure_does_not_trigger_full_sync(self):
+        result = self.run_sync(SYNC_TEST_FAIL='marker-probe')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.calls(), [])
 
     def test_available_database_signatures_are_published_and_not_deleted(self):
         for repo in ('core', 'multilib', 'extra'):
@@ -212,6 +259,11 @@ class SyncTests(unittest.TestCase):
         for repo in ('core', 'multilib', 'extra'):
             stages = [c['stage'] for c in self.calls() if c['repo'] == repo]
             self.assertLess(stages.index('packages'), stages.index('publish'))
+
+    def test_null_contents_transfers_packages_and_signatures(self):
+        result = self.run_sync(SYNC_TEST_EMPTY_REMOTE='1', SYNC_TEST_NULL_CONTENTS='1')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(sum(call['stage'] == 'packages' for call in self.calls()), 6)
 
     def test_empty_remote_directory_transfers_packages_and_signatures(self):
         result = self.run_sync(SYNC_TEST_EMPTY_REMOTE='1')
@@ -275,10 +327,10 @@ class SyncTests(unittest.TestCase):
         self.assertEqual([c['stage'] for c in self.calls()], ['metadata'])
 
     def test_missing_credentials_and_unsafe_bucket_fail_before_network(self):
-        for name in ('AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY', 'BUCKET_NAME'):
+        for name in ('AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY', 'AWS_BUCKET_NAME', 'AWS_ENDPOINT_URL'):
             with self.subTest(name=name):
                 self.assertNotEqual(self.run_sync(**{name: ''}).returncode, 0)
-        self.assertNotEqual(self.run_sync(BUCKET_NAME='../bad;bucket').returncode, 0)
+        self.assertNotEqual(self.run_sync(AWS_BUCKET_NAME='../bad;bucket').returncode, 0)
         self.assertEqual(self.calls(), [])
 
 

@@ -4,7 +4,6 @@ import io
 import json
 import os
 from pathlib import Path
-import re
 import subprocess
 import tarfile
 import tempfile
@@ -42,8 +41,7 @@ class PublicationTests(unittest.TestCase):
         self.remote = {name: (self.root / name).read_bytes() for name in self.hashes}
         self.catalog = self.repo + '.sha256.json'
         self.remote[self.catalog] = json.dumps(self.hashes).encode()
-        self.env = {'GH_REPO': 'Lenuma-inc/lunaos-repo', 'FTP_SERVER': 'ftp.example.org',
-                    'FTP_USERNAME': 'test', 'FTP_PASSWORD': 'test', 'SERVER_DIR': 'bucket/lunaos-repo/'}
+        self.env = {'GH_REPO': 'Lenuma-inc/lunaos-repo', 'AWS_BUCKET_NAME': 'bucket', 'AWS_ENDPOINT_URL': 'https://s3.test-region.example.test', 'AWS_REGION': ''}
 
     def release_command(self, args, **kwargs):
         self.commands.append(args)
@@ -56,29 +54,25 @@ class PublicationTests(unittest.TestCase):
                                          'digest': 'sha256:' + hashlib.sha256(path.read_bytes()).hexdigest()}
         return subprocess.CompletedProcess(args, 0, '{"id": 10}', '')
 
-    def ftp_command(self, args, **kwargs):
-        commands = kwargs['input']
-        self.commands.append(commands)
-        if match := re.search(r'get "([^"]+)" -o "([^"]+)"', commands):
-            if match[1] in self.remote:
-                Path(match[2]).write_bytes(self.remote[match[1]])
-        if match := re.search(r'mirror [^\n]+ "([^"]+)" "[^"]+"', commands):
-            for path in Path(match[1]).iterdir():
+    def s3_command(self, args, **kwargs):
+        self.assertEqual(args[:5], ['aws', '--endpoint-url', 'https://s3.test-region.example.test', '--region', 'test-region'])
+        args = args[5:]
+        self.commands.append(args)
+        target = 's3://bucket/lunaos-repo/'
+        if args[:2] == ['s3api', 'list-objects-v2']:
+            self.assertEqual(args[2:], ['--bucket', 'bucket', '--prefix', 'lunaos-repo/', '--delimiter', '/', '--output', 'json'])
+            contents = [{'Key': 'lunaos-repo/' + name} for name in self.remote] or None
+            return subprocess.CompletedProcess(args, 0, json.dumps({'Contents': contents}))
+        if args[:2] == ['s3', 'rm']:
+            self.remote.pop(args[2].removeprefix(target))
+        elif '--recursive' in args:
+            for path in Path(args[2]).iterdir():
                 self.remote[path.name] = path.read_bytes()
-        if match := re.search(r'cls -1 > "([^"]+)"', commands):
-            Path(match[1]).write_text('\n'.join(self.remote) + '\n')
-        for name in re.findall(r'^rm "([^"]+)"', commands, re.MULTILINE):
-            self.remote.pop(name)
-        if match := re.search(r'put "([^"]+)" -o "([^"]+)"', commands):
-            self.remote[match[2]] = Path(match[1]).read_bytes()
+        elif args[2].startswith(target):
+            Path(args[3]).write_bytes(self.remote[args[2].removeprefix(target)])
+        else:
+            self.remote[args[3].removeprefix(target)] = Path(args[2]).read_bytes()
         return subprocess.CompletedProcess(args, 0)
-
-    def test_ftp_requires_certificate_and_hostname_verification(self) -> None:
-        with patch.dict(os.environ, self.env), patch.object(publisher.subprocess, 'run', side_effect=self.ftp_command):
-            publisher.publish_s3(self.root, self.repo, self.hashes, self.metadata)
-        for commands in self.commands:
-            self.assertIn('set ssl:check-hostname yes\n', commands)
-            self.assertIn('set ssl:verify-certificate yes\n', commands)
 
     def test_release_keeps_unchanged_assets_and_removes_orphans_after_metadata_upload(self):
         self.assets[self.repo + '.db']['digest'] = 'sha256:' + '0' * 64
@@ -129,11 +123,12 @@ class PublicationTests(unittest.TestCase):
 
     def test_s3_keeps_unchanged_files_and_uploads_catalog_after_cleanup(self):
         self.remote['orphan.pkg.tar.zst.sig'] = b'old'
-        with patch.dict(os.environ, self.env), patch.object(publisher.subprocess, 'run', side_effect=self.ftp_command):
+        with patch.dict(os.environ, self.env), patch.object(publisher.subprocess, 'run', side_effect=self.s3_command):
             publisher.publish_s3(self.root, self.repo, self.hashes, self.metadata)
-        self.assertFalse(any('mirror ' in commands for commands in self.commands))
+        self.assertFalse(any('--recursive' in commands for commands in self.commands))
         self.assertNotIn('orphan.pkg.tar.zst.sig', self.remote)
-        self.assertLess(self.commands[-1].index('rm '), self.commands[-1].index('put '))
+        self.assertEqual(self.commands[-2][:2], ['s3', 'rm'])
+        self.assertTrue(self.commands[-1][3].endswith('/' + self.catalog))
         self.assertEqual(json.loads(self.remote[self.catalog]), self.hashes)
 
     def test_s3_missing_files_and_same_size_changes_are_uploaded_before_metadata(self):
@@ -142,31 +137,32 @@ class PublicationTests(unittest.TestCase):
         old[self.package + '.sig'] = '0' * 64
         old[self.repo + '.db'] = '1' * 64
         self.remote[self.catalog] = json.dumps(old).encode()
-        with patch.dict(os.environ, self.env), patch.object(publisher.subprocess, 'run', side_effect=self.ftp_command):
+        with patch.dict(os.environ, self.env), patch.object(publisher.subprocess, 'run', side_effect=self.s3_command):
             publisher.publish_s3(self.root, self.repo, self.hashes, self.metadata)
-        mirrors = [command for command in self.commands if 'mirror ' in command]
+        mirrors = [command for command in self.commands if '--recursive' in command]
         self.assertEqual(len(mirrors), 2)
-        self.assertIn('/packages"', mirrors[0])
-        self.assertIn('/databases"', mirrors[1])
+        self.assertEqual(Path(mirrors[0][2]).name, 'packages')
+        self.assertEqual(Path(mirrors[1][2]).name, 'databases')
         self.assertEqual(self.remote[self.package], (self.root / self.package).read_bytes())
 
     def test_s3_incomplete_upload_does_not_publish_metadata_or_catalog(self):
         self.remote.pop(self.package)
         def command(args, **kwargs):
-            if 'mirror ' in kwargs['input']:
-                commands = re.sub(r'mirror [^\n]+\n', '', kwargs['input'])
-                return self.ftp_command(args, **(kwargs | {'input': commands}))
-            return self.ftp_command(args, **kwargs)
+            if '--recursive' in args:
+                self.commands.append(args[5:])
+                return subprocess.CompletedProcess(args, 0)
+            return self.s3_command(args, **kwargs)
         with patch.dict(os.environ, self.env), patch.object(publisher.subprocess, 'run', side_effect=command):
-            with self.assertRaisesRegex(RuntimeError, 'FTP verification failed'):
+            with self.assertRaisesRegex(RuntimeError, 'S3 verification failed'):
                 publisher.publish_s3(self.root, self.repo, self.hashes, self.metadata)
-        self.assertFalse(any('/databases"' in commands or 'put ' in commands for commands in self.commands))
+        uploads = [args for args in self.commands if args[:2] == ['s3', 'cp'] and not args[2].startswith('s3://')]
+        self.assertEqual([Path(args[2]).name for args in uploads], ['packages'])
 
     def test_s3_first_upload_without_catalog_transfers_all_payloads(self):
-        self.remote.pop(self.catalog)
-        with patch.dict(os.environ, self.env), patch.object(publisher.subprocess, 'run', side_effect=self.ftp_command):
+        self.remote.clear()
+        with patch.dict(os.environ, self.env), patch.object(publisher.subprocess, 'run', side_effect=self.s3_command):
             publisher.publish_s3(self.root, self.repo, self.hashes, self.metadata)
-        self.assertEqual(sum('mirror ' in commands for commands in self.commands), 2)
+        self.assertEqual(sum('--recursive' in commands for commands in self.commands), 2)
 
     def test_signing_preserves_valid_signatures_and_repairs_invalid_ones(self):
         binary = self.root / "bin"

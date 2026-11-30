@@ -264,6 +264,12 @@ class SyncTests(unittest.TestCase):
         result = self.run_sync(SYNC_TEST_EMPTY_REMOTE='1', SYNC_TEST_NULL_CONTENTS='1')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(sum(call['stage'] == 'packages' for call in self.calls()), 6)
+        self.assertEqual(result.stdout.count(': downloading '), 6)
+        self.assertEqual(result.stdout.count(': uploaded '), 6)
+        for repo in ('core', 'multilib', 'extra'):
+            lines = [line for line in result.stdout.splitlines() if line.startswith(f'[OK] {repo}: uploaded ')]
+            self.assertRegex(lines[0], r'\(1/2, \d+\.\d{2} MiB/s avg, ETA \d+:\d{2}:\d{2}\)$')
+            self.assertRegex(lines[1], r'\(2/2, \d+\.\d{2} MiB/s avg, ETA 00:00:00\)$')
 
     def test_empty_remote_directory_transfers_packages_and_signatures(self):
         result = self.run_sync(SYNC_TEST_EMPTY_REMOTE='1')

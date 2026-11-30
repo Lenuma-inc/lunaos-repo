@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Publish verified repository files without replacing unchanged packages."""
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import hashlib
 import json
 import os
@@ -174,11 +175,28 @@ def publish_s3(root: Path, repo: str, hashes: dict[str, str], metadata: set[str]
         for phase, required in (("packages", hashes.keys() - metadata), ("databases", hashes.keys())):
             selected = changed & (metadata if phase == "databases" else hashes.keys() - metadata)
             if selected:
-                directory = staging / phase
-                directory.mkdir()
-                for name in selected:
-                    (directory / name).symlink_to((root / name).resolve())
-                aws("s3", "cp", str(directory), target, "--recursive", "--follow-symlinks", "--only-show-errors")
+                sizes = {name: (root / name).stat().st_size for name in sorted(selected)}
+                total_bytes = sum(sizes.values())
+                uploaded_bytes = 0
+                print(f"[INFO] S3 {repo}: uploading {len(sizes)} {phase} files", flush=True)
+                started = time.monotonic()
+
+                def upload(name):
+                    print(f"[INFO] S3 {repo}: uploading {name}", flush=True)
+                    aws("s3", "cp", str((root / name).resolve()), target + name, "--only-show-errors")
+                    return name
+
+                with ThreadPoolExecutor(max_workers=1 if phase == "databases" else 4) as pool:
+                    uploads = [pool.submit(upload, name) for name in sizes]
+                    for done, future in enumerate(as_completed(uploads), 1):
+                        name = future.result()
+                        uploaded_bytes += sizes[name]
+                        elapsed = max(time.monotonic() - started, 0.001)
+                        rate = uploaded_bytes / elapsed
+                        eta = int((total_bytes - uploaded_bytes) / rate + 0.5) if rate else 0
+                        print(f"[OK] S3 {repo}: uploaded {name} ({done}/{len(sizes)}, "
+                              f"{rate / 1048576:.2f} MiB/s avg, "
+                              f"ETA {eta // 3600:02d}:{eta // 60 % 60:02d}:{eta % 60:02d})", flush=True)
             present = list_remote()
             if missing := required - present:
                 raise RuntimeError("S3 verification failed: " + ", ".join(sorted(missing)))

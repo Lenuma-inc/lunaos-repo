@@ -71,6 +71,7 @@ transfer() {
     local file="$1" staging downloaded=0 mirror size
     staging=$(mktemp -d "$TEMP_DIR/package.XXXXXXXXXX")
     trap "rm -rf -- '$staging'" EXIT
+    printf '[INFO] %s: downloading %s\n' "$repo" "$file"
     for mirror in "$MIRROR_BASE" https://frankfurt.mirror.pkgbuild.com https://ftp.halifax.rwth-aachen.de/archlinux; do
         if curl --fail --silent --show-error --location --retry 2 \
             --output "$staging/$file" "$mirror/$repo/os/x86_64/$file"; then
@@ -86,8 +87,26 @@ transfer() {
         (cd "$staging" && sha256sum --check --quiet checksums)
     fi
     aws_s3 s3 cp "$staging/$file" "$target_dir/$file" --only-show-errors
+    report_transfer "$file" "$(stat -c %s "$staging/$file")"
 }
-export -f aws_s3 transfer
+
+report_transfer() (
+    local file="$1" bytes="$2" done total_bytes
+    flock -x 9
+    read -r done total_bytes < "$TEMP_DIR/transfer.progress"
+    done=$((done + 1))
+    total_bytes=$((total_bytes + bytes))
+    printf '%s %s\n' "$done" "$total_bytes" > "$TEMP_DIR/transfer.progress"
+    awk -v repo="$repo" -v file="$file" -v done="$done" -v total="$TRANSFER_TOTAL" \
+        -v bytes="$total_bytes" -v start="$TRANSFER_STARTED" -v now="$EPOCHREALTIME" 'BEGIN {
+        elapsed = now - start
+        if (elapsed < 0.001) elapsed = 0.001
+        eta = int(elapsed * (total - done) / done + 0.5)
+        printf "[OK] %s: uploaded %s (%d/%d, %.2f MiB/s avg, ETA %02d:%02d:%02d)\n",
+            repo, file, done, total, bytes / 1048576 / elapsed, int(eta / 3600), int(eta / 60) % 60, eta % 60
+    }'
+) 9>"$TEMP_DIR/transfer.lock"
+export -f aws_s3 transfer report_transfer
 export TEMP_DIR MIRROR_BASE AWS_BUCKET_NAME
 
 curl --fail --silent --show-error --location --retry 2 \
@@ -209,7 +228,11 @@ PY
     awk 'FILENAME == ARGV[1] { if ($1 ~ /^[0-9]+$/) sizes[$2] = $1; next }
          $2 == "?" || !($1 in sizes) || sizes[$1] != $2 { print $1 }' \
         "$TEMP_DIR/remote.sizes" "$TEMP_DIR/expected.sizes" > "$TEMP_DIR/transfer.names"
-    echo "[INFO] $repo: $(wc -l < "$TEMP_DIR/transfer.names") of $(wc -l < "$TEMP_DIR/required.names") files need transfer"
+    TRANSFER_TOTAL=$(wc -l < "$TEMP_DIR/transfer.names")
+    echo "[INFO] $repo: $TRANSFER_TOTAL of $(wc -l < "$TEMP_DIR/required.names") files need transfer"
+    printf '0 0\n' > "$TEMP_DIR/transfer.progress"
+    TRANSFER_STARTED=$EPOCHREALTIME
+    export TRANSFER_TOTAL TRANSFER_STARTED
 
     # Each worker stages one verified file; S3 publishes only complete uploads.
     xargs -r -d '\n' -P "$PARALLEL_JOBS" -I '{}' \

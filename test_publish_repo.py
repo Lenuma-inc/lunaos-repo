@@ -1,3 +1,4 @@
+from contextlib import redirect_stdout
 import hashlib
 import importlib.util
 import io
@@ -65,9 +66,6 @@ class PublicationTests(unittest.TestCase):
             return subprocess.CompletedProcess(args, 0, json.dumps({'Contents': contents}))
         if args[:2] == ['s3', 'rm']:
             self.remote.pop(args[2].removeprefix(target))
-        elif '--recursive' in args:
-            for path in Path(args[2]).iterdir():
-                self.remote[path.name] = path.read_bytes()
         elif args[2].startswith(target):
             Path(args[3]).write_bytes(self.remote[args[2].removeprefix(target)])
         else:
@@ -121,11 +119,15 @@ class PublicationTests(unittest.TestCase):
         self.assertEqual(command.call_count, 2)
         sleep.assert_called_once_with(1)
 
+    def s3_uploads(self):
+        return [Path(args[2]).name for args in self.commands
+                if args[:2] == ['s3', 'cp'] and not args[2].startswith('s3://')]
+
     def test_s3_keeps_unchanged_files_and_uploads_catalog_after_cleanup(self):
         self.remote['orphan.pkg.tar.zst.sig'] = b'old'
         with patch.dict(os.environ, self.env), patch.object(publisher.subprocess, 'run', side_effect=self.s3_command):
             publisher.publish_s3(self.root, self.repo, self.hashes, self.metadata)
-        self.assertFalse(any('--recursive' in commands for commands in self.commands))
+        self.assertEqual(self.s3_uploads(), [self.catalog])
         self.assertNotIn('orphan.pkg.tar.zst.sig', self.remote)
         self.assertEqual(self.commands[-2][:2], ['s3', 'rm'])
         self.assertTrue(self.commands[-1][3].endswith('/' + self.catalog))
@@ -139,30 +141,35 @@ class PublicationTests(unittest.TestCase):
         self.remote[self.catalog] = json.dumps(old).encode()
         with patch.dict(os.environ, self.env), patch.object(publisher.subprocess, 'run', side_effect=self.s3_command):
             publisher.publish_s3(self.root, self.repo, self.hashes, self.metadata)
-        mirrors = [command for command in self.commands if '--recursive' in command]
-        self.assertEqual(len(mirrors), 2)
-        self.assertEqual(Path(mirrors[0][2]).name, 'packages')
-        self.assertEqual(Path(mirrors[1][2]).name, 'databases')
+        uploads = self.s3_uploads()
+        self.assertCountEqual(uploads[:2], [self.package, self.package + '.sig'])
+        self.assertEqual(uploads[2:], [self.repo + '.db', self.catalog])
         self.assertEqual(self.remote[self.package], (self.root / self.package).read_bytes())
 
     def test_s3_incomplete_upload_does_not_publish_metadata_or_catalog(self):
         self.remote.pop(self.package)
         def command(args, **kwargs):
-            if '--recursive' in args:
+            if args[5:7] == ['s3', 'cp'] and Path(args[7]).name == self.package:
                 self.commands.append(args[5:])
                 return subprocess.CompletedProcess(args, 0)
             return self.s3_command(args, **kwargs)
         with patch.dict(os.environ, self.env), patch.object(publisher.subprocess, 'run', side_effect=command):
             with self.assertRaisesRegex(RuntimeError, 'S3 verification failed'):
                 publisher.publish_s3(self.root, self.repo, self.hashes, self.metadata)
-        uploads = [args for args in self.commands if args[:2] == ['s3', 'cp'] and not args[2].startswith('s3://')]
-        self.assertEqual([Path(args[2]).name for args in uploads], ['packages'])
+        self.assertEqual(self.s3_uploads(), [self.package])
 
     def test_s3_first_upload_without_catalog_transfers_all_payloads(self):
         self.remote.clear()
-        with patch.dict(os.environ, self.env), patch.object(publisher.subprocess, 'run', side_effect=self.s3_command):
+        log = io.StringIO()
+        with (patch.dict(os.environ, self.env), redirect_stdout(log),
+              patch.object(publisher.subprocess, 'run', side_effect=self.s3_command)):
             publisher.publish_s3(self.root, self.repo, self.hashes, self.metadata)
-        self.assertEqual(sum('--recursive' in commands for commands in self.commands), 2)
+        self.assertCountEqual(self.s3_uploads(), [*self.hashes, self.catalog])
+        lines = [line for line in log.getvalue().splitlines() if ': uploaded ' in line]
+        self.assertEqual(len(lines), len(self.hashes))
+        self.assertRegex(lines[0], r'\(1/2, \d+\.\d{2} MiB/s avg, ETA \d+:\d{2}:\d{2}\)$')
+        self.assertRegex(lines[1], r'\(2/2, \d+\.\d{2} MiB/s avg, ETA 00:00:00\)$')
+        self.assertIn('ETA 00:00:00', lines[-1])
 
     def test_signing_preserves_valid_signatures_and_repairs_invalid_ones(self):
         binary = self.root / "bin"
